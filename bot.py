@@ -32,7 +32,7 @@ def feed_get(path, params=None):
         with urllib.request.urlopen(req, timeout=20) as response:
             data = json.loads(response.read().decode())
     except urllib.error.HTTPError as e:
-        detail = e.read().decode()
+        detail = e.read().decode("utf-8", errors="replace")
         raise Exception("خطأ API " + str(e.code) + ": " + detail)
 
     if not data.get("ok"):
