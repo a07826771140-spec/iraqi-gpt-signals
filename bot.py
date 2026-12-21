@@ -14,7 +14,7 @@ def send_message(chat_id, text):
     data = json.dumps({
         "chat_id": chat_id,
         "text": text
-    }).encode()
+    }).    }).encode("utf-8")
     req = urllib.request.Request(
         URL + "sendMessage",
         data=data,
