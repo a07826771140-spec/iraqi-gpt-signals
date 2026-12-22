@@ -1,4 +1,3 @@
-
 import os
 import json
 import time
@@ -6,248 +5,293 @@ import urllib.request
 import urllib.parse
 import urllib.error
 
+# Falcon OTC IQ - experimental signals only
+# Uses OTCFeed REST candles. Free-plan data is delayed by 15 minutes.
+# No auto-trading. No order placement.
+
 TOKEN = os.getenv("BOT_TOKEN")
 API_KEY = os.getenv("OTCFEED_API_KEY")
-URL = f"https://api.telegram.org/bot{TOKEN}/"
+TG_URL = f"https://api.telegram.org/bot{TOKEN}/"
+FEED_URL = "https://otcfeed.com"
+MAX_PAIRS = 8
+MIN_SCORE = 3
+REQUEST_TIMEOUT = 20
 
-def send_message(chat_id, text):
-    data = json.dumps({
-        "chat_id": chat_id,
-        "text": text
-    }).encode("utf-8")
-
+def telegram(method, payload=None):
+    body = json.dumps(payload or {}).encode("utf-8")
     req = urllib.request.Request(
-        URL + "sendMessage",
-        data=data,
+        TG_URL + method,
+        data=body,
         headers={"Content-Type": "application/json"}
     )
-    urllib.request.urlopen(req, timeout=20)
+    with urllib.request.urlopen(req, timeout=REQUEST_TIMEOUT) as response:
+        result = json.loads(response.read().decode("utf-8"))
+    if not result.get("ok"):
+        raise RuntimeError(result.get("description", "Telegram API error"))
+    return result
+
+def send_message(chat_id, text):
+    telegram("sendMessage", {"chat_id": chat_id, "text": text})
 
 def feed_get(path, params=None):
     if not API_KEY:
-        raise Exception("مفتاح OTCFEED_API_KEY غير موجود")
-
-    query = "?" + urllib.parse.urlencode(params) if params else ""
+        raise RuntimeError("مفتاح OTCFEED_API_KEY غير موجود في إعدادات الاستضافة")
+    query = "?" + urllib.parse.urlencode(params or {})
     req = urllib.request.Request(
-        "https://otcfeed.com" + path + query,
+        FEED_URL + path + query,
         headers={"Authorization": "Bearer " + API_KEY}
     )
-
     try:
-        with urllib.request.urlopen(req, timeout=20) as response:
-            data = json.loads(response.read().decode())
-    except urllib.error.HTTPError as e:
-        detail = e.read().decode("utf-8", errors="replace")
-        raise Exception("خطأ API " + str(e.code) + ": " + detail)
-
+        with urllib.request.urlopen(req, timeout=REQUEST_TIMEOUT) as response:
+            data = json.loads(response.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", errors="replace")
+        raise RuntimeError(f"OTCFeed HTTP {exc.code}: {detail[:300]}")
     if not data.get("ok"):
-        raise Exception(data.get("error", "خطأ غير معروف"))
-
+        raise RuntimeError(data.get("error", "خطأ غير معروف من OTCFeed"))
     return data
 
-def get_market_data():
+def get_symbols():
     data = feed_get("/v1/symbols")
-
     symbols = [
-        s for s in data.get("symbols", [])
-        if s.get("symbol", "").startswith("po.")
+        item for item in data.get("symbols", [])
+        if str(item.get("symbol", "")).startswith("po.")
     ]
+    # Prefer pairs marked active, but keep the list usable if that field is absent.
+    symbols.sort(key=lambda item: bool(item.get("active", True)), reverse=True)
+    return symbols[:MAX_PAIRS]
 
-    if not symbols:
-        raise Exception("لا توجد أزواج OTC متاحة")
-
-    symbol = symbols[0]["symbol"]
-
-    result = feed_get("/v1/candles", {
+def get_candles(symbol, timeframe):
+    data = feed_get("/v1/candles", {
         "symbol": symbol,
-        "tf": "1m",
-        "limit": 30
+        "tf": timeframe,
+        "limit": 80
     })
-
-    candles = result.get("candles", [])
-
-    if len(candles) < 20:
-        raise Exception("عدد الشموع غير كافٍ للتحليل")
-
-    closes = []
-
-    for candle in candles:
-        try:
-            closes.append(float(candle["close"]))
-        except (KeyError, TypeError, ValueError):
-            raise Exception("بيانات الشموع غير مكتملة")
-
-    return symbol, closes
+    raw = data.get("candles", [])
+    candles = [
+        c for c in raw
+        if c.get("complete") is True
+        and all(k in c for k in ("open", "high", "low", "close", "time"))
+    ]
+    candles.sort(key=lambda c: int(c["time"]))
+    if len(candles) < 30:
+        raise RuntimeError(f"شموع مكتملة غير كافية للزوج {symbol} ({timeframe})")
+    return candles, data
 
 def ema(values, period):
     if len(values) < period:
         return None
-
     result = sum(values[:period]) / period
-    multiplier = 2 / (period + 1)
-
-    for price in values[period:]:
-        result = (price - result) * multiplier + result
-
+    alpha = 2.0 / (period + 1)
+    for value in values[period:]:
+        result = alpha * value + (1 - alpha) * result
     return result
 
-def calculate_rsi(values, period=14):
-    if len(values) <= period:
+def rsi(values, period=14):
+    if len(values) < period + 1:
+        return None
+    changes = [values[i] - values[i - 1] for i in range(1, len(values))]
+    recent = changes[-period:]
+    gains = sum(max(change, 0) for change in recent) / period
+    losses = sum(max(-change, 0) for change in recent) / period
+    if losses == 0:
+        return 100.0 if gains else 50.0
+    strength = gains / losses
+    return 100 - (100 / (1 + strength))
+
+def analyze(candles):
+    # Only fully closed candles are passed into this function.
+    closes = [float(c["close"]) for c in candles]
+    opens = [float(c["open"]) for c in candles]
+    highs = [float(c["high"]) for c in candles]
+    lows = [float(c["low"]) for c in candles]
+
+    fast = ema(closes, 5)
+    slow = ema(closes, 13)
+    previous_fast = ema(closes[:-1], 5)
+    momentum = rsi(closes, 14)
+    if None in (fast, slow, previous_fast, momentum):
         return None
 
-    changes = [
-        values[i] - values[i-1]
-        for i in range(1, len(values))
-    ]
+    last_open, last_close = opens[-1], closes[-1]
+    candle_range = max(highs[-1] - lows[-1], 1e-12)
+    body_ratio = abs(last_close - last_open) / candle_range
 
-    gains = [max(x, 0) for x in changes[-period:]]
-    losses = [max(-x, 0) for x in changes[-period:]]
+    call_score = 0
+    put_score = 0
 
-    avg_gain = sum(gains) / period
-    avg_loss = sum(losses) / period
+    if fast > slow:
+        call_score += 1
+    elif fast < slow:
+        put_score += 1
 
-    if avg_loss == 0:
-        return 100 if avg_gain > 0 else 50
+    if fast > previous_fast:
+        call_score += 1
+    elif fast < previous_fast:
+        put_score += 1
 
-    rs = avg_gain / avg_loss
-    return 100 - (100 / (1 + rs))
+    if 50 < momentum < 68:
+        call_score += 1
+    elif 32 < momentum < 50:
+        put_score += 1
 
-def analyze(closes, expiry):
-    if expiry == 1:
-        fast_period = 5
-        slow_period = 9
-    else:
-        fast_period = 5
-        slow_period = 13
+    if last_close > last_open and body_ratio >= 0.35:
+        call_score += 1
+    elif last_close < last_open and body_ratio >= 0.35:
+        put_score += 1
 
-    fast = ema(closes, fast_period)
-    slow = ema(closes, slow_period)
-    rsi = calculate_rsi(closes)
-
-    if fast is None or slow is None or rsi is None:
-        return None
-
-    previous_fast = ema(closes[:-1], fast_period)
-
-    if previous_fast is None:
-        return None
-
-    if fast > slow and fast > previous_fast and 50 < rsi < 68:
-        return "CALL"
-
-    if fast < slow and fast < previous_fast and 32 < rsi < 50:
-        return "PUT"
-
+    if call_score >= MIN_SCORE and call_score > put_score:
+        return {"direction": "CALL", "score": call_score, "rsi": momentum}
+    if put_score >= MIN_SCORE and put_score > call_score:
+        return {"direction": "PUT", "score": put_score, "rsi": momentum}
     return None
 
-def make_signal():
-    symbol, closes = get_market_data()
+def scan_market():
+    symbols = get_symbols()
+    if not symbols:
+        raise RuntimeError("ما حصلت أزواج Pocket Option OTC حالياً")
 
-    signal_1 = analyze(closes, 1)
-    signal_5 = analyze(closes, 5)
+    found = {"1m": [], "5m": []}
+    errors = []
+    checked = 0
 
-    message = (
-        "🦅 FALCON OTC IQ\n"
-        "━━━━━━━━━━━━━━\n"
-        "الزوج: " + symbol + "\n"
-        "السعر الأخير: " + str(closes[-1]) + "\n\n"
-    )
+    for item in symbols:
+        symbol = item["symbol"]
+        for timeframe in ("1m", "5m"):
+            try:
+                candles, response = get_candles(symbol, timeframe)
+                checked += 1
+                result = analyze(candles)
+                if result:
+                    payout = response.get("payout")
+                    payout_value = None
+                    if isinstance(payout, dict):
+                        payout_value = payout.get("value")
+                    elif isinstance(payout, (int, float)):
+                        payout_value = payout
+                    found[timeframe].append({
+                        "symbol": symbol,
+                        "direction": result["direction"],
+                        "score": result["score"],
+                        "rsi": result["rsi"],
+                        "price": float(candles[-1]["close"]),
+                        "time": int(candles[-1]["time"]),
+                        "payout": payout_value
+                    })
+            except Exception as exc:
+                errors.append(f"{symbol} {timeframe}: {str(exc)[:100]}")
 
-    if signal_1:
-        message += (
-            "⏱️ تحليل الدقيقة:\n"
-            + ("🟢 CALL شراء" if signal_1 == "CALL" else "🔴 PUT بيع")
-            + "\n\n"
+    for timeframe in found:
+        found[timeframe].sort(
+            key=lambda signal: (signal["score"], signal["payout"] or 0),
+            reverse=True
         )
-    else:
-        message += "⏱️ الدقيقة: لا توجد إشارة واضحة\n\n"
+    return found, checked, len(symbols), errors
 
-    if signal_5:
-        message += (
-            "⏱️ تحليل 5 دقائق:\n"
-            + ("🟢 CALL شراء" if signal_5 == "CALL" else "🔴 PUT بيع")
-            + "\n\n"
-        )
-    else:
-        message += "⏱️ 5 دقائق: لا توجد إشارة واضحة\n\n"
+def format_scan():
+    found, checked, pair_count, errors = scan_market()
+    lines = [
+        "🦅 FALCON OTC IQ",
+        "━━━━━━━━━━━━━━━━",
+        "فحص تجريبي لبيانات OTCFeed المجانية",
+        "⚠️ البيانات المجانية متأخرة 15 دقيقة؛ هذه ليست إشارات مباشرة.",
+        f"الأزواج المفحوصة: {pair_count} | طلبات الشموع الناجحة: {checked}",
+        ""
+    ]
 
-    message += (
-        "━━━━━━━━━━━━━━\n"
-        "📊 تحليل فني تجريبي\n"
-        "⚠️ الإشارات غير مضمونة الربح.\n"
-        "لا يوجد تنفيذ صفقات تلقائي."
-    )
+    for timeframe, title in (("1m", "⏱️ تحليل الدقيقة"), ("5m", "⏱️ تحليل 5 دقائق")):
+        lines.append(title)
+        candidates = found[timeframe][:3]
+        if not candidates:
+            lines.append("لا توجد فرصة اجتازت شروط الفلترة.")
+        else:
+            for signal in candidates:
+                direction = "🟢 CALL / شراء" if signal["direction"] == "CALL" else "🔴 PUT / بيع"
+                payout_text = f" | العائد المعروض: {signal['payout']}%" if signal["payout"] is not None else ""
+                lines.append(
+                    f"{signal['symbol']} — {direction}\n"
+                    f"قوة الشروط: {signal['score']}/4 | RSI: {signal['rsi']:.1f}"
+                    f"{payout_text}"
+                )
+        lines.append("")
 
-    return message
+    lines.extend([
+        "━━━━━━━━━━━━━━━━",
+        "هذه نتائج اختبار فني وليست توصية تداول.",
+        "لا يوجد تنفيذ صفقات تلقائي، ولا يوجد ضمان للربح."
+    ])
+    if errors:
+        lines.append(f"\nملاحظة: تعذر فحص {len(errors)} طلب/طلبات؛ استخدم /testapi للتأكد.")
+    return "\n".join(lines)
 
 def test_api():
-    symbol, closes = get_market_data()
-
+    symbols = get_symbols()
+    if not symbols:
+        raise RuntimeError("اتصال ناجح لكن لا توجد أزواج Pocket Option OTC متاحة")
+    symbol = symbols[0]["symbol"]
+    candles, response = get_candles(symbol, "1m")
     return (
         "نجح الاتصال بـ OTCFeed ✅\n"
-        "الزوج: " + symbol + "\n"
-        "آخر إغلاق: " + str(closes[-1]) + "\n"
-        "عدد الشموع: " + str(len(closes))
+        f"زوج الاختبار: {symbol}\n"
+        f"شموع الدقيقة المكتملة: {len(candles)}\n"
+        f"آخر إغلاق: {candles[-1]['close']}\n"
+        "نوع البيانات: مجانية ومتأخرة 15 دقيقة\n"
+        "هذا اختبار بيانات، وليس إشارة تداول."
+    )
+
+def help_text():
+    return (
+        "🦅 Falcon OTC IQ\n\n"
+        "/testapi - فحص الاتصال والبيانات\n"
+        "/scan - فحص أفضل فرص OTC للدقيقة و5 دقائق\n"
+        "/signal - نفس أمر الفحص\n"
+        "/myid - عرض رقم حساب Telegram\n\n"
+        "ملاحظة: النسخة الحالية للاختبار فقط، وبيانات الخطة المجانية متأخرة 15 دقيقة."
     )
 
 def main():
-    offset = None
+    if not TOKEN:
+        raise RuntimeError("BOT_TOKEN غير موجود في متغيرات الاستضافة")
+    if not API_KEY:
+        raise RuntimeError("OTCFEED_API_KEY غير موجود في متغيرات الاستضافة")
 
+    offset = None
     while True:
         try:
-            poll = URL + "getUpdates?timeout=30"
-
+            params = {"timeout": 30}
             if offset is not None:
-                poll += "&offset=" + str(offset)
-
-            with urllib.request.urlopen(poll, timeout=40) as response:
-                updates = json.loads(response.read().decode())
+                params["offset"] = offset
+            poll_url = TG_URL + "getUpdates?" + urllib.parse.urlencode(params)
+            req = urllib.request.Request(poll_url)
+            with urllib.request.urlopen(req, timeout=40) as response:
+                updates = json.loads(response.read().decode("utf-8"))
 
             for update in updates.get("result", []):
                 offset = update["update_id"] + 1
                 message = update.get("message", {})
                 chat_id = message.get("chat", {}).get("id")
-                command = message.get("text", "").split()[0].split("@")[0] if message.get("text") else ""
-
+                text = message.get("text", "")
+                command = text.split()[0].split("@")[0].lower() if text else ""
                 if not chat_id:
                     continue
-                if command == "/myid":
-                    send_message(
-                        chat_id,
-                        "رقم حسابك في Telegram:\n" + str(chat_id)
-                    )
 
-                elif command == "/start":
-                                   
-                    send_message(
-                        chat_id,
-                        "أهلاً بك في Falcon OTC IQ 🇮🇶\n"
-                        "بوت إشارات OTC تجريبي.\n\n"
-                        "/testapi - فحص الاتصال\n"
-                        "/signal - تحليل السوق"
-                    )
-
-                elif command == "/testapi":
-                    try:
+                try:
+                    if command in ("/start", "/help"):
+                        send_message(chat_id, help_text())
+                    elif command == "/myid":
+                        send_message(chat_id, f"رقم حسابك في Telegram:\n{chat_id}")
+                    elif command == "/testapi":
                         send_message(chat_id, test_api())
-                    except Exception as e:
-                        send_message(chat_id, "فشل الاختبار:\n" + str(e))
-
-                elif command == "/signal":
-                    try:
-                        send_message(chat_id, make_signal())
-                    except Exception as e:
-                        send_message(chat_id, "تعذر التحليل:\n" + str(e))
-
-                else:
-                    send_message(
-                        chat_id,
-                        "الأوامر:\n/start\n/testapi\n/signal"
-                    )
+                    elif command in ("/scan", "/signal"):
+                        send_message(chat_id, "⏳ دا أفحص أزواج OTC... انتظر شوي.")
+                        send_message(chat_id, format_scan())
+                    else:
+                        send_message(chat_id, help_text())
+                except Exception as exc:
+                    send_message(chat_id, "صار خطأ أثناء الطلب:\n" + str(exc)[:700])
 
         except Exception:
             time.sleep(5)
 
 if __name__ == "__main__":
-    if TOKEN:
-        main()
+    main()
