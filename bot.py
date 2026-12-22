@@ -211,8 +211,7 @@ def main():
 
                 if not chat_id:
                     continue
-
-                                    if command == "/myid":
+                if command == "/myid":
                     send_message(
                         chat_id,
                         "رقم حسابك في Telegram:\n" + str(chat_id)
