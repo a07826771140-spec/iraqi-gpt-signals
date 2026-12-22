@@ -219,7 +219,7 @@ def main():
                     )
 
                 elif command == "/start":
-                                   ":
+                                   
                     send_message(
                         chat_id,
                         "أهلاً بك في Falcon OTC IQ 🇮🇶\n"
