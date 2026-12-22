@@ -14,7 +14,8 @@ def send_message(chat_id, text):
     data = json.dumps({
         "chat_id": chat_id,
         "text": text
-     }).encode("utf-8")
+    }).encode("utf-8")
+
     req = urllib.request.Request(
         URL + "sendMessage",
         data=data,
@@ -23,11 +24,15 @@ def send_message(chat_id, text):
     urllib.request.urlopen(req, timeout=20)
 
 def feed_get(path, params=None):
+    if not API_KEY:
+        raise Exception("مفتاح OTCFEED_API_KEY غير موجود")
+
     query = "?" + urllib.parse.urlencode(params) if params else ""
     req = urllib.request.Request(
         "https://otcfeed.com" + path + query,
         headers={"Authorization": "Bearer " + API_KEY}
     )
+
     try:
         with urllib.request.urlopen(req, timeout=20) as response:
             data = json.loads(response.read().decode())
@@ -37,51 +42,152 @@ def feed_get(path, params=None):
 
     if not data.get("ok"):
         raise Exception(data.get("error", "خطأ غير معروف"))
+
     return data
 
-def test_api():
-    if not API_KEY:
-        return "مفتاح OTCFEED_API_KEY غير موجود."
-
+def get_market_data():
     data = feed_get("/v1/symbols")
+
     symbols = [
         s for s in data.get("symbols", [])
         if s.get("symbol", "").startswith("po.")
     ]
 
     if not symbols:
-        return "لم أجد أزواج Pocket Option."
+        raise Exception("لا توجد أزواج OTC متاحة")
 
     symbol = symbols[0]["symbol"]
 
     result = feed_get("/v1/candles", {
         "symbol": symbol,
         "tf": "1m",
-        "limit": 5
+        "limit": 30
     })
 
     candles = result.get("candles", [])
 
-    if not candles:
-        return "الاتصال نجح لكن لا توجد شموع لهذا الزوج."
+    if len(candles) < 20:
+        raise Exception("عدد الشموع غير كافٍ للتحليل")
 
-    last = candles[-1]
-    payout = result.get("payout", {})
-    payout_text = payout.get("value", "غير متوفر") if isinstance(payout, dict) else "غير متوفر"
+    closes = []
 
-    candle_time = time.strftime(
-        "%Y-%m-%d %H:%M UTC",
-        time.gmtime(last["time"])
+    for candle in candles:
+        try:
+            closes.append(float(candle["close"]))
+        except (KeyError, TypeError, ValueError):
+            raise Exception("بيانات الشموع غير مكتملة")
+
+    return symbol, closes
+
+def ema(values, period):
+    if len(values) < period:
+        return None
+
+    result = sum(values[:period]) / period
+    multiplier = 2 / (period + 1)
+
+    for price in values[period:]:
+        result = (price - result) * multiplier + result
+
+    return result
+
+def calculate_rsi(values, period=14):
+    if len(values) <= period:
+        return None
+
+    changes = [
+        values[i] - values[i-1]
+        for i in range(1, len(values))
+    ]
+
+    gains = [max(x, 0) for x in changes[-period:]]
+    losses = [max(-x, 0) for x in changes[-period:]]
+
+    avg_gain = sum(gains) / period
+    avg_loss = sum(losses) / period
+
+    if avg_loss == 0:
+        return 100 if avg_gain > 0 else 50
+
+    rs = avg_gain / avg_loss
+    return 100 - (100 / (1 + rs))
+
+def analyze(closes, expiry):
+    if expiry == 1:
+        fast_period = 5
+        slow_period = 9
+    else:
+        fast_period = 5
+        slow_period = 13
+
+    fast = ema(closes, fast_period)
+    slow = ema(closes, slow_period)
+    rsi = calculate_rsi(closes)
+
+    if fast is None or slow is None or rsi is None:
+        return None
+
+    previous_fast = ema(closes[:-1], fast_period)
+
+    if previous_fast is None:
+        return None
+
+    if fast > slow and fast > previous_fast and 50 < rsi < 68:
+        return "CALL"
+
+    if fast < slow and fast < previous_fast and 32 < rsi < 50:
+        return "PUT"
+
+    return None
+
+def make_signal():
+    symbol, closes = get_market_data()
+
+    signal_1 = analyze(closes, 1)
+    signal_5 = analyze(closes, 5)
+
+    message = (
+        "🦅 FALCON OTC IQ\n"
+        "━━━━━━━━━━━━━━\n"
+        "الزوج: " + symbol + "\n"
+        "السعر الأخير: " + str(closes[-1]) + "\n\n"
     )
+
+    if signal_1:
+        message += (
+            "⏱️ تحليل الدقيقة:\n"
+            + ("🟢 CALL شراء" if signal_1 == "CALL" else "🔴 PUT بيع")
+            + "\n\n"
+        )
+    else:
+        message += "⏱️ الدقيقة: لا توجد إشارة واضحة\n\n"
+
+    if signal_5:
+        message += (
+            "⏱️ تحليل 5 دقائق:\n"
+            + ("🟢 CALL شراء" if signal_5 == "CALL" else "🔴 PUT بيع")
+            + "\n\n"
+        )
+    else:
+        message += "⏱️ 5 دقائق: لا توجد إشارة واضحة\n\n"
+
+    message += (
+        "━━━━━━━━━━━━━━\n"
+        "📊 تحليل فني تجريبي\n"
+        "⚠️ الإشارات غير مضمونة الربح.\n"
+        "لا يوجد تنفيذ صفقات تلقائي."
+    )
+
+    return message
+
+def test_api():
+    symbol, closes = get_market_data()
 
     return (
         "نجح الاتصال بـ OTCFeed ✅\n"
-        "زوج الاختبار: " + symbol + "\n"
-        "آخر سعر إغلاق: " + str(last["close"]) + "\n"
-        "العائد المعروض: " + str(payout_text) + "%\n"
-        "وقت الشمعة: " + candle_time + "\n"
-        "عدد الشموع المستلمة: " + str(len(candles)) + "\n\n"
-        "هذا اختبار بيانات فقط، وليس إشارة دخول."
+        "الزوج: " + symbol + "\n"
+        "آخر إغلاق: " + str(closes[-1]) + "\n"
+        "عدد الشموع: " + str(len(closes))
     )
 
 def main():
@@ -90,6 +196,7 @@ def main():
     while True:
         try:
             poll = URL + "getUpdates?timeout=30"
+
             if offset is not None:
                 poll += "&offset=" + str(offset)
 
@@ -100,7 +207,7 @@ def main():
                 offset = update["update_id"] + 1
                 message = update.get("message", {})
                 chat_id = message.get("chat", {}).get("id")
-                command = message.get("text", "").split()[0] if message.get("text") else ""
+                command = message.get("text", "").split()[0].split("@")[0] if message.get("text") else ""
 
                 if not chat_id:
                     continue
@@ -109,9 +216,9 @@ def main():
                     send_message(
                         chat_id,
                         "أهلاً بك في Falcon OTC IQ 🇮🇶\n"
-                        "بوت إشارات تجريبي بدون تداول آلي.\n"
-                        "اكتب /testapi لفحص بيانات السوق.\n"
-                        "اكتب /signal لفحص حالة الإشارات."
+                        "بوت إشارات OTC تجريبي.\n\n"
+                        "/testapi - فحص الاتصال\n"
+                        "/signal - تحليل السوق"
                     )
 
                 elif command == "/testapi":
@@ -121,11 +228,10 @@ def main():
                         send_message(chat_id, "فشل الاختبار:\n" + str(e))
 
                 elif command == "/signal":
-                    send_message(
-                        chat_id,
-                        "لا توجد إشارة دخول موثوقة حالياً.\n"
-                        "اكتب /testapi لفحص الاتصال أولاً."
-                    )
+                    try:
+                        send_message(chat_id, make_signal())
+                    except Exception as e:
+                        send_message(chat_id, "تعذر التحليل:\n" + str(e))
 
                 else:
                     send_message(
