@@ -212,7 +212,14 @@ def main():
                 if not chat_id:
                     continue
 
-                if command == "/start":
+                                if command == "/myid":
+                    send_message(
+                        chat_id,
+                        "رقم حسابك في Telegram:\n" + str(chat_id)
+                    )
+
+                elif command == "/start":
+                                   ":
                     send_message(
                         chat_id,
                         "أهلاً بك في Falcon OTC IQ 🇮🇶\n"
